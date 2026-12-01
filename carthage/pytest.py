@@ -205,7 +205,7 @@ def load_test_plugin(test_file, spec: plugin_spec, *,
     Load a Carthage plugin for use in tests.  *test_file* is the path to the
     source file from which this function is called, typically
     ``__file__``.  *spec* is a plugin specification in the same form accepted
-    by :funcref:`carthage.plugins.load_plugin`.  A relative path in *spec* is
+    by :func:`carthage.plugins.load_plugin`.  A relative path in *spec* is
     interpreted relative to the directory containing *test_file* rather than
     the current working directory, so a plugin checked out next to the test
     tree can be referenced without dependence on where pytest was invoked.
@@ -219,7 +219,7 @@ def load_test_plugin(test_file, spec: plugin_spec, *,
 
     :returns: the :class:`carthage.plugins.CarthagePlugin` for the loaded
         plugin, which may be used to access the plugin's resources and
-        python modules, e.g. via :funcref:`carthage.plugins.CarthagePlugin.import_module`.
+        python modules, e.g. via :func:`carthage.plugins.CarthagePlugin.import_module`.
 
     '''
     test_file = Path(test_file)

@@ -1,8 +1,9 @@
 .. _deferred_dependency:
+
 Deferred Dependencies
 =====================
 
-When :ref:`Objects are instantiated <dependency_injection:how` Carthage typically instantiates each dependency prior to instantiating the object that the dependency is injected into.
+When :ref:`Objects are instantiated <dependency_injection:how>` Carthage typically instantiates each dependency prior to instantiating the object that the dependency is injected into.
 Sometimes this is undesirable. Consider a VM that is cloned multiple times from a Windows image.
 
 #. Generating the windows base image takes significant time.

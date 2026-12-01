@@ -280,8 +280,8 @@ class ImageVolume(SetupTaskMixin, AsyncInjectable):
     Supports a populate callback to populate an image before first use.
 
     :param directory: The directory where unqualified images are
-    searched for and where any new files are created (when an image is
-    uncompressed for example). Defaults to {vm_image_dir}.
+        searched for and where any new files are created (when an image is
+        uncompressed for example). Defaults to {vm_image_dir}.
 
     :param name: The name of the image. It can be either an unqualified image name like ``base_vm`` or a full path name including extension.
 

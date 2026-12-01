@@ -149,7 +149,7 @@ class CdContext:
 
     :param path: A path under which to create the cd and temporary directory.
     :param iso_name: The name of the CD to create; the final output is ``path/iso_name``
-    :param *options:  any remaining positional arguments are passed as genisoimage options.
+    :param *options*:  any remaining positional arguments are passed as genisoimage options.
 
     '''
     

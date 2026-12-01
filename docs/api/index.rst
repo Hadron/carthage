@@ -11,7 +11,7 @@ API Documentation
    events
    machines
    oci
-   images
+   images/index
    ssh
    files
    plugins

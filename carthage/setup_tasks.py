@@ -592,11 +592,12 @@ def setup_task(description, *,
 
     :param before: Run this task before the task referenced in *before*.
 
-    :param check_source_time: Can be used to disable source time check as follows::
+    :param check_source_time: Can be used to disable source time
+        check as follows::
 
-        @setup_task("ignore source updates", check_source_time=False)
-        async def ignore_source_updates(self):
-            ...
+            @setup_task("ignore source updates", check_source_time=False)
+            async def ignore_source_updates(self):
+                ...
 
     '''
     global _task_order

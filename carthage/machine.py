@@ -304,7 +304,7 @@ class NetworkedMixin:
 
     '''Represents something like a :class:`AbstractMachineModel` or a :class:`carthage.podman.PodmanPod` that generates a set of network_links from a :class:`~NetworkConfig`.
 
-    When :meth:`resolve_networking` is called, if *self.injector* provides :ref:`network_namespace_key`,  then the network_links are reused from the object providing that dependency.  Typical usage is for a :class:`~carthage.oci.OciPod` or similar network namespace in which a :class:`AbstractMachineModel` will be run to provide *network_namespace_key*.
+    When :meth:`resolve_networking` is called, if *self.injector* provides ``carthage.machine.network_namespace_key``,  then the network_links are reused from the object providing that dependency.  Typical usage is for a :class:`~carthage.oci.OciPod` or similar network namespace in which a :class:`AbstractMachineModel` will be run to provide *network_namespace_key*.
 
 
     '''
@@ -622,8 +622,8 @@ class Machine(NetworkedMixin, AsyncInjectable, SshMixin):
 
         This implementation calls :meth:`ssh`.
         Ssh has really bad quoting; it effectively  removes one level of quoting from the input.
-This handles quoting and  makes sure each argument is a separate argument on the eventual shell;
-it works like :meth:`carthage.container.Container.container_command` and is used to give a consistent interface by :meth:`run_command`.
+        This handles quoting and  makes sure each argument is a separate argument on the eventual shell;
+        it works like :meth:`carthage.container.Container.container_command` and is used to give a consistent interface by :meth:`run_command`.
         By the time *run_command* is awaited, the command will have completed.
 '''
         if _user is None:

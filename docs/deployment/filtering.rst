@@ -1,8 +1,9 @@
 .. _deployables:filtering:
+
 Filtering Deployables
 =====================
 
-.. py:mod:: carthage.deployment
+.. py:currentmodule:: carthage.deployment
 
 Functions like :func:`run_deployment` default to acting on all the deployables they encounter. Similarly the :ref:`Deployment CLI <deployment:cli>` defaults to acting on all objects.
 This may not be desirable:

@@ -476,7 +476,7 @@ Every :class:`carthage.machine.BaseCustomization` (including MachineCustomizatio
         See :meth:`~carthage.machine.AbstractMachineModel.resolve_networking` for documentation.
 
         In adition to the standard behavior, if  :meth:`machine_type` is an instance of :class:`~carthage.local.LocalMachineMixin`,
-then call :func:`carthage.local.process_local_network_config` to learn about local bridges.
+        then call :func:`carthage.local.process_local_network_config` to learn about local bridges.
         '''
         res = await super().resolve_networking(*args, **kwargs)
         from carthage.local import LocalMachineMixin, process_local_network_config, LocalMachine
@@ -537,7 +537,7 @@ class CarthageLayout(ModelGroup):
 
     #. :ref:`carthage-runner <carthage_runner>` looks for a :class:`CarthageLayout` to instantiate after loading plugins.  If the console is used, the layout is made available in the *layout* local variable of the console.  If a command is run, the command is run in the context of the layout.
 
-    #. Layouts that set the `carthage.kvstore.persistent_seed_path` in the context of their :class:`Injector` will have persistent assignments of things like IP addresses and MAC addresses loaded from the seed path when instantiated.
+    #. Layouts that set the ``carthage.kvstore.persistent_seed_path`` in the context of their :class:`Injector` will have persistent assignments of things like IP addresses and MAC addresses loaded from the seed path when instantiated.
 
     '''
 

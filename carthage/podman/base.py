@@ -1026,11 +1026,11 @@ class ContainerfileImage(OciImage, no_auto_inject=True):
     :param container_context: A directory with a Containerfile and potentially other files used by the Containerfile.  This can be specified either in a call to the constructor or in a subclass definition.  In the constructor, this is resolved relative to the current directory.  In a subclass, this is resolved relative to the package (or module) in which the class is defined.
 
     :param build_args: A dictionary; keys will be the name of ARGs and
-    the value will be the value passed in with ``--build-arg``.  The
-    dictionary will be run through resolve_deferred.  As a special
-    case, if one of the values is an :class:`OciImage`, then value of
-    the build_arg will be the image tag of that image.  This can be
-    used for handling base images.
+        the value will be the value passed in with ``--build-arg``.  The
+        dictionary will be run through resolve_deferred.  As a special
+        case, if one of the values is an :class:`OciImage`, then value of
+        the build_arg will be the image tag of that image.  This can be
+        used for handling base images.
 
     This class does respect :class:`OciMount` and :class:`OciEnviron`
     in the injector hierarchy.

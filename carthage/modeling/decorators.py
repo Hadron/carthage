@@ -176,9 +176,10 @@ def dynamic_name(name):
 
         for i in range(3):
             @dynamic_name(f'i{i+1}')
-    class ignored: square = i*i
+            class ignored:
+                square = i*i
 
-    Will define threevariables i1 through i3, with values of squares (i1 = 0, i2 =1, i3 = 4).
+    Will define three variables i1 through i3, with values of squares (i1 = 0, i2 =1, i3 = 4).
     '''
     name = fixup_dynamic_name(name)
 

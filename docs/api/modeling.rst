@@ -1,5 +1,3 @@
-.. _modeling:
-
 Carthage Modeling Module
 ========================
 
@@ -7,7 +5,7 @@ Base Models
 ***********
 
 .. automodule:: carthage.modeling
-  :members: + InjectableModel, ModelContainer, ModelGrou, CarthageLayout, ModelTask, MachineModel
+  :members: + InjectableModel, ModelContainer, ModelGroup, CarthageLayout, ModelTasks, MachineModel
 
 Decorators
 **********

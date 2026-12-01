@@ -43,6 +43,11 @@ class memoproperty:
 
     def __init__(self, fun):
         functools.update_wrapper(self, fun)
+        # Introspection tools (e.g. Sphinx's autodoc) follow __wrapped__ to
+        # the wrapped function and misclassify this descriptor as a method,
+        # then fail to get a signature for it.  Drop the link now that the
+        # useful attributes have been copied.
+        del self.__dict__['__wrapped__']
         self.fun = fun
         self.name = fun.__name__
 

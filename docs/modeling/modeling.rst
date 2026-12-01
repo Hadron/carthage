@@ -25,6 +25,8 @@ With such a model, one might instantiate the layout by applying an injector::
 The *layout* class is an instance of :class:`.CarthageLayout` which is a kind of :class:`InjectableModelType`.  By default each assignment of a type  in the class body of a :class:`InjectableModelType` is turned into a runtime instantiation.  This means that while ``layout.foo`` is a class (or actually a class property), ``layout_instance.foo`` is an :class:`injector_access`.  The first time ``layout_instance.foo`` is accessed, ``layout_instance.injector`` is used to instantiate it.  Thereafter, ``layout_instance.foo`` is an instance of ``layout.foo``.
 
 
+.. _modeling:decorators:
+
 The Modeling Language
 *********************
 

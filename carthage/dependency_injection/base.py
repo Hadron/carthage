@@ -410,21 +410,21 @@ Return the first injector in our parent chain containing *k* or None if there is
             and its parents.
 
         :param predicate: A list of constraints that must all be
-        present in the key, or a callable that returns true if the key
-        should be included. The predicate is a mandatory argument;
-        while it is possible to pass in something like ``lambda k:
-        True`` to get all keys, this is only likely to be desirable
-        when writing inspection code to examine the injection system.
-        Supplementary injection keys and third party plugins will add
-        InjectionKeys using targets in manners unexpected by the
-        target class.  When filtering for a target it is best to have
-        a constraint with a well-defined meaning in the context of
-        that class; as an example :class:`~carthage.Machine` uses the
-        *host* constraint for a FQDN.
+            present in the key, or a callable that returns true if the key
+            should be included. The predicate is a mandatory argument;
+            while it is possible to pass in something like ``lambda k:
+            True`` to get all keys, this is only likely to be desirable
+            when writing inspection code to examine the injection system.
+            Supplementary injection keys and third party plugins will add
+            InjectionKeys using targets in manners unexpected by the
+            target class.  When filtering for a target it is best to have
+            a constraint with a well-defined meaning in the context of
+            that class; as an example :class:`~carthage.Machine` uses the
+            *host* constraint for a FQDN.
 
         :param target: A target type to filter against. This can be
-        *None* to filter against all targets.  Again, that is likely
-        to be useful only in inspection logic.
+            *None* to filter against all targets.  Again, that is likely
+            to be useful only in inspection logic.
 
         :param stop_at: An injector which must be a parent of this injector.  Do not progress past that injector in finding keys.  So if *stop_at* is *self*, only locally registered keys are returned.
 
@@ -521,10 +521,10 @@ Return the first injector in our parent chain containing *k* or None if there is
         :param futures: If the result cannot be determined immediately, then a future will be added to this list.
 
         :param defer_dependencies: If *key.defer* is True and
-        *defer_dependencies* is True, return (and place) a
-        :class:`DeferredInjection`. Unless *key.optional* is True, it
-        is an error if the injector hierarchy provides no dependency
-        for *key* at the time *get_instance* is called. If *defer_dependencies* is false, then *key.defer* is ignored. *defer_dependencies* is True when *get_instance* is called while instantiating a class and handling its dependencies.
+            *defer_dependencies* is True, return (and place) a
+            :class:`DeferredInjection`. Unless *key.optional* is True, it
+            is an error if the injector hierarchy provides no dependency
+            for *key* at the time *get_instance* is called. If *defer_dependencies* is false, then *key.defer* is ignored. *defer_dependencies* is True when *get_instance* is called while instantiating a class and handling its dependencies.
         
         Note that If any of *loop* or *futures*  are provided, both must be provided.  If *loop* is provided, then the return may be a future.
 
@@ -1053,7 +1053,7 @@ class DeferredInjection:
     async def instantiate_async(self):
         '''
         Instantiates the deferred injection.
-        After the first successful call, *``self.value`` returns the result of ``self.injector.get_instance(self.key)``
+        After the first successful call, ``self.value`` returns the result of ``self.injector.get_instance(self.key)``
         Handles the case where an explicit value is passed in rather than an injector and injection key.
         '''
         if self.value_ is not NotPresent:
@@ -1189,7 +1189,7 @@ def inject_autokwargs(**dependencies):
         @inject(foo = bar)
         class baz(Injectable):
 
-    :class:`InjectionKey`s with *_optional* set to NotPresent are not required.
+    Any :class:`InjectionKey` with *_optional* set to NotPresent is not required.
     '''
     def wrap(cls):
         inject(**dependencies)(cls)
@@ -1558,11 +1558,11 @@ def injector_xref(injectable_key: InjectionKey,
     :param injectable_key: The :class:`InjectionKey` of an :class:`Injectable` or an :class:`Injector` in which the target is actually looked up.  If *None*, then look up in the current injector.
 
     :param target_key: An :class:`InjectionKey` registered with the
-    injector belonging to *injectable_key*.  It is important that
-    *target_key* actually be provided by that injector.  In the common
-    case where the parent of *injectable_key* eventually chains back
-    to the injector in which this *injector_xref* is provided, a loop
-    can happen otherwise.
+        injector belonging to *injectable_key*.  It is important that
+        *target_key* actually be provided by that injector.  In the common
+        case where the parent of *injectable_key* eventually chains back
+        to the injector in which this *injector_xref* is provided, a loop
+        can happen otherwise.
 
     '''
     # If we return an AsyncInjectable that needs to be ready, our
@@ -1690,7 +1690,7 @@ def instantiation_not_ready(ready=False):
 
     The *bar* dependency of *foo* will be brought to *async_ready* state.  However, *foo* itself will not be ready: *foo.async_ready()* will not be called.
 
-    Do not confuse this function with :var:`instantitate_to_ready`.  This is a context manager to manipulate the desired ready state.  *instantiate_to_ready* is an internal context variable that tracks desired ready state.
+    Do not confuse this function with ``instantiate_to_ready``.  This is a context manager to manipulate the desired ready state.  *instantiate_to_ready* is an internal context variable that tracks desired ready state.
     Calling ``instantiation_not_ready(ready=True)`` may be a bit counter-intuitive; it will reverse the effect of calling ``instantiation_not_ready()`` and turn on default ready state.
     
     '''
