@@ -841,6 +841,8 @@ class FilesystemCustomization(BaseCustomization):
 
     '''
     A Customization class for interacting with the filesystem either of a :class:`carthage.container.Container`, :class:`ImageVolume` or :class:`Machine`.  If possible (for containers and image volumes), do not actually boot the machine.
+
+    *path* is a local representation of the target's filesystem: for a Machine it is an sshfs mount of the machine's root (see :meth:`Machine.filesystem_access`), for a Container or ImageVolume it is a local volume path.  Path operations on it (``mkdir``, ``open``, ...) therefore act on the target's filesystem.  Commands are different: :meth:`run_command` executes on the target itself, so paths passed to commands must be as seen from the target (e.g. ``/etc/foo``), not as seen from *path*.
 '''
 
     def __init__(self, apply_to, **kwargs):
