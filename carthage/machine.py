@@ -636,6 +636,21 @@ class Machine(NetworkedMixin, AsyncInjectable, SshMixin):
             _bg=_bg, _bg_exc=_bg_exc, **kwargs)
 
 
+    def socket_forward(self, path, user=None):
+        '''Return an async context exposing a remote Unix stream socket locally.
+
+        The context yields a local socket Path supporting independent concurrent
+        connections to *path*. The remote connection is made as *user*, defaulting
+        to runas_user. Implementations own listener and transport cleanup and must
+        not expose an unauthenticated remote TCP service to implement this API.
+
+        This is byte-stream forwarding, not Unix ancillary-message forwarding:
+        original peer credentials and file descriptors are not transported.
+        Implementations must document any directional-EOF or lifetime limits.
+        Unsupported machine implementations raise NotImplementedError.
+        '''
+        raise NotImplementedError(f'{type(self).__name__} does not implement socket forwarding')
+
     async def sshfs_process_factory(self, user):
         if user != self.ssh_login_user:
             raise ValueError(f'{self.__class__.__qualname__} cannot set up filesystem access when runas_user != ssh_login_user')
