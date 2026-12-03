@@ -305,6 +305,7 @@ def handle_git_url(spec, injector):
     # pull; if someone goes to the trouble of setting up submodules,
     # we respect that.
     if dest.is_dir() and dest.joinpath('.git').is_dir():
+        return dest
         if not config.pull_plugins:
             return dest
         if branch:
