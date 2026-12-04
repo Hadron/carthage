@@ -119,6 +119,7 @@ base_injector.add_provider(carthage.network.external_network)
 base_injector.add_provider(carthage.network.BridgeNetwork, allow_multiple=True)
 
 base_injector.add_provider(InjectionKey(carthage.ssh.SshAgent), carthage.ssh.ssh_agent)
+base_injector.add_provider(InjectionKey(carthage.ssh.SshMountFixup), carthage.ssh.ssh_mount_fixup)
 base_injector(carthage.cloud_init.enable_cloud_init_plugins)
 
 __all__ += ['base_injector']

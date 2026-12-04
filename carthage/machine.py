@@ -636,20 +636,70 @@ class Machine(NetworkedMixin, AsyncInjectable, SshMixin):
             _bg=_bg, _bg_exc=_bg_exc, **kwargs)
 
 
-    def socket_forward(self, path, user=None):
+    @contextlib.asynccontextmanager
+    async def socket_forward(self, path, user=None):
         '''Return an async context exposing a remote Unix stream socket locally.
 
         The context yields a local socket Path supporting independent concurrent
-        connections to *path*. The remote connection is made as *user*, defaulting
-        to runas_user. Implementations own listener and transport cleanup and must
-        not expose an unauthenticated remote TCP service to implement this API.
+        connections to *path*.  Each connection to the yielded socket opens its
+        own connection to *path* on this machine.  The target path must be
+        absolute; local paths may be relative.  Implementations must preserve
+        socket pathnames or reject names their transport cannot represent.
+        Existing entries at listener paths are unlinked before binding.
+
+        The caller must ensure that unauthorized users cannot modify the target
+        socket's containing directory or replace directory entries used to reach
+        it.  Normal filesystem symlink and permission semantics apply; the target
+        service may replace its socket between connections.
+
+        The default implementation is an SSH local forward
+        (``ssh -N -L local:path``), so the remote connection is made as
+        :attr:`ssh_login_user`; passing a different *user* raises
+        :class:`ValueError`, as :meth:`run_command` does.  Implementations that
+        transport bytes by another means (for example SSM, used by
+        :class:`~carthage_aws.AwsSsmMixin`) override this method.
 
         This is byte-stream forwarding, not Unix ancillary-message forwarding:
         original peer credentials and file descriptors are not transported.
-        Implementations must document any directional-EOF or lifetime limits.
-        Unsupported machine implementations raise NotImplementedError.
+        The SSH forward is terminated and the local socket removed on exit.
         '''
-        raise NotImplementedError(f'{type(self).__name__} does not implement socket forwarding')
+        user = self.runas_user if user is None else user
+        if user != self.ssh_login_user:
+            raise ValueError(f'{self.__class__.__qualname__} cannot forward a socket for runas_user different than ssh_login_user; consider BecomePrivilegedMixin.')
+        path = os.fspath(path)
+        if not isinstance(path, str) or not path.startswith('/'):
+            raise ValueError('socket_forward requires an absolute Unix socket path')
+        def validate_path(value):
+            # OpenSSH's -L grammar removes backslashes/brackets and treats
+            # colons and line endings as syntax, independently of shell quoting.
+            if any(c in value for c in ':\\[]\x00\r\n'):
+                raise ValueError('Unix socket path contains unsupported SSH forwarding syntax')
+            if len(os.fsencode(value)) > 107:
+                raise ValueError('Unix socket path is too long')
+        validate_path(path)
+        with tempfile.TemporaryDirectory(prefix='sockfwd-', dir=self.config_layout.local_run_dir) as tmp:
+            local_socket = Path(tmp)/'socket'
+            validate_path(str(local_socket))
+            local_socket.unlink(missing_ok=True)
+            process = self.ssh(
+                f'-L{local_socket}:{path}',
+                '-oStreamLocalBindUnlink=yes',
+                '-N',
+                _bg=True, _bg_exc=False)
+            try:
+                for _ in range(100):
+                    if local_socket.exists():
+                        break
+                    await asyncio.sleep(.1)
+                else:
+                    raise TimeoutError('ssh local forward did not start')
+                yield local_socket
+            finally:
+                process.terminate()
+                with contextlib.suppress(BaseException):
+                    await process
+                with contextlib.suppress(OSError):
+                    local_socket.unlink()
 
     async def sshfs_process_factory(self, user):
         if user != self.ssh_login_user:

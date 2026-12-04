@@ -5,10 +5,14 @@
 # WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the file
 # LICENSE for details.
+import asyncio
 import json
 import os
 import pytest
 import shutil
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from carthage.podman import *
 from carthage.oci import oci_container_image, OciExposedPort, OciMount
@@ -16,7 +20,7 @@ from carthage.ansible import *
 from carthage.container import container_image
 from carthage.modeling import *
 from carthage.image import SshAuthorizedKeyCustomizations
-from carthage.ssh import SshKey
+from carthage.ssh import SshKey, SshMountFixup
 from carthage import *
 from carthage.pki import PkiCustomizations, PemBundleTrustStore, trust_roots_key
 from carthage.become_privileged import BecomePrivilegedMixin
@@ -34,7 +38,21 @@ def enable_podman():
     base_injector(carthage.plugins.load_plugin, 'carthage.podman')
 
 @pytest.fixture(scope='module')
-def ainjector(enable_podman, container_host_fixture, loop):
+def ssh_mount_fixup(loop):
+    '''Resolve :class:`SshMountFixup` (registered on the base injector) so
+    that, when running as the "root" of a rootless user namespace (for
+    example under ``podman unshare``), the system ssh config is readable for
+    the ssh-based tests.  It is a no-op outside such a namespace.  The mount,
+    if any, is removed when the base injector shuts down.
+    '''
+    inj = base_injector.claim('ssh_mount_fixup')(AsyncInjector)
+    fixup = loop.run_until_complete(
+        inj.get_instance_async(InjectionKey(SshMountFixup, _ready=False)))
+    yield fixup
+    inj.close()
+
+@pytest.fixture(scope='module')
+def ainjector(enable_podman, container_host_fixture, loop, ssh_mount_fixup):
     ainjector = base_injector.claim('test_podman.py')(AsyncInjector)
     config = ainjector.injector(carthage.ConfigLayout)
     config.state_dir = state_dir
@@ -329,6 +347,132 @@ async def test_container_ssh(ainjector):
                 await machine.ssh_online()
     finally:
         await machine.delete()
+
+
+@async_test
+async def test_socket_forward(ainjector, monkeypatch):
+    l = await ainjector(podman_layout)
+    ainjector = l.ainjector
+    machine = l.ssh_test.machine
+    await ainjector.get_instance_async(SshKey)
+    try:
+        await machine.async_become_ready()
+        machine.stop_timeout = 1
+        async with machine.machine_running(ssh_online=False):
+            await machine.container_exec('apt', 'update')
+            await machine.container_exec(
+                'apt', '-y', '--no-install-recommends', 'install',
+                'openssh-server', 'socat')
+            await machine.apply_customization(SshAuthorizedKeyCustomizations)
+            try:
+                await machine.container_exec('mkdir', '/run/sshd')
+            except carthage.sh.ErrorReturnCode:
+                # may already exist
+                pass
+            await machine.container_exec('/usr/sbin/sshd')
+            with TestTiming(400):
+                await machine.ssh_online()
+            # Run the echo service in the background.  container_exec with
+            # _bg returns a coroutine that would not complete while socat keeps
+            # running, so schedule it and cancel it when we are done.
+            echo_proc = asyncio.ensure_future(machine.container_exec(
+                'socat', 'UNIX-LISTEN:/tmp/echo.sock,fork,reuseaddr', 'EXEC:cat',
+                _bg=True, _bg_exc=False))
+            import tempfile
+            temporary_directory = tempfile.TemporaryDirectory
+            canary = Path(machine.config_layout.local_run_dir)/'socket-forward-canary'
+            canary = canary.absolute()
+            canary.write_text('unchanged')
+
+            def directory_with_entry(*args, **kwargs):
+                directory = temporary_directory(*args, **kwargs)
+                if kwargs.get('prefix') == 'sockfwd-':
+                    (Path(directory.name)/'socket').symlink_to(canary)
+                return directory
+
+            monkeypatch.setattr(tempfile, 'TemporaryDirectory', directory_with_entry)
+            monkeypatch.setattr(machine.config_layout, 'local_run_dir',
+                                os.path.relpath(machine.config_layout.local_run_dir))
+            try:
+                with TestTiming(400):
+                    async with machine.socket_forward('/tmp/echo.sock') as local_socket:
+                        # The local socket exists as soon as the ssh forward is
+                        # established, which can be before socat has bound its
+                        # remote socket; retry until the service is reachable.
+                        def echo(payload):
+                            for attempt in range(40):
+                                s = socket.socket(socket.AF_UNIX)
+                                s.settimeout(10)
+                                try:
+                                    s.connect(str(local_socket))
+                                    s.sendall(payload)
+                                    return s.recv(len(payload))
+                                except OSError:
+                                    if attempt == 39:
+                                        raise
+                                    time.sleep(0.25)
+                                finally:
+                                    s.close()
+                        # independent concurrent connections each get their own
+                        # reply through the one forward
+                        with ThreadPoolExecutor(2) as pool:
+                            results = list(pool.map(echo, [b'HELLO-1', b'HELLO-2']))
+                        assert results == [b'HELLO-1', b'HELLO-2']
+                        # and a follow-up connection works after the first
+                        assert echo(b'BINARY-\x00\x01\x02') == b'BINARY-\x00\x01\x02'
+                # the forward is torn down when the context exits
+                assert not local_socket.exists()
+                assert canary.read_text() == 'unchanged'
+            finally:
+                canary.unlink(missing_ok=True)
+                echo_proc.cancel()
+                try:
+                    await echo_proc
+                except asyncio.CancelledError:
+                    pass
+    finally:
+        await machine.delete()
+
+
+def test_ssh_mount_fixup(ssh_mount_fixup):
+    '''Exercise SshMountFixup: _copy copies the readable parts of a tree,
+    skips unreadable entries, and never follows a symlink out of the tree.  In
+    a rootless user namespace the fixture has additionally bound a
+    self-owned copy over /etc/ssh so that ssh can read the system config.
+    '''
+    from carthage import ssh as carthage_ssh
+    import os
+    import pathlib
+    import tempfile
+    rootless = carthage_ssh._in_rootless_namespace()
+    assert isinstance(rootless, bool)
+    fixup = ssh_mount_fixup
+    assert isinstance(fixup, SshMountFixup)
+    with tempfile.TemporaryDirectory() as td:
+        src = pathlib.Path(td)/'etc_ssh'
+        (src/'sub').mkdir(parents=True)
+        (src/'readable.conf').write_text('Host foo\n')
+        (src/'sub'/'inner.conf').write_text('Host bar\n')
+        outside = pathlib.Path(td)/'outside.conf'
+        outside.write_text('Host outside\n')
+        os.symlink(str(outside), src/'escape.conf')
+        if os.getuid() != 0:
+            secret = src/'secret_key'
+            secret.write_text('keydata')
+            os.chmod(secret, 0)
+        dst = pathlib.Path(td)/'copy'
+        fixup._copy(str(src), str(dst))
+        assert (dst/'readable.conf').read_text() == 'Host foo\n'
+        assert (dst/'sub'/'inner.conf').read_text() == 'Host bar\n'
+        assert not (dst/'escape.conf').exists()  # escaping symlink not followed
+        if os.getuid() != 0:
+            assert not (dst/'secret_key').exists()  # unreadable skipped
+    if rootless:
+        assert fixup.mounted
+        assert fixup.tmpdir is not None
+        # /etc/ssh is now a distinct mount, owned by us
+        assert os.stat('/etc/ssh').st_dev != os.stat('/etc').st_dev
+        assert os.stat('/etc/ssh/ssh_config').st_uid == os.getuid()
 
 
 @async_test

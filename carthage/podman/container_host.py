@@ -1,4 +1,4 @@
-# Copyright (C)  2022, 2023, 2024, 2025, Hadron Industries, Inc.
+# Copyright (C)  2022, 2023, 2024, 2025, 2026, Hadron Industries, Inc.
 # Carthage is free software; you can redistribute it and/or modify
 # it under the terms of the GNU Lesser General Public License version 3
 # as published by the Free Software Foundation. It is distributed
@@ -26,6 +26,7 @@ from carthage.dependency_injection import *
 from .. import sh, ConfigLayout, become_privileged, deployment
 from ..machine import AbstractMachineModel, Machine
 from ..utils import memoproperty
+from ..ssh import sftp_server_locations
 from ..oci import *
 
 __all__ = []
@@ -501,7 +502,7 @@ def local_sftp_server()->str:
     '''
     Return the path of a local sftp server.
     '''
-    for location in become_privileged.sftp_server_locations:
+    for location in sftp_server_locations:
         if os.path.exists(location):
             return location
     raise FileNotFoundError('Could not find an sftp server')

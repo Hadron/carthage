@@ -1,4 +1,4 @@
-# Copyright (C) 2018, 2019, 2020, 2021, 2022, 2024, 2025, Hadron Industries, Inc.
+# Copyright (C) 2018, 2019, 2020, 2021, 2022, 2024, 2025, 2026, Hadron Industries, Inc.
 # Carthage is free software; you can redistribute it and/or modify
 # it under the terms of the GNU Lesser General Public License version 3
 # as published by the Free Software Foundation. It is distributed
@@ -12,6 +12,9 @@ import contextlib
 import dataclasses
 import io
 import os
+import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from .dependency_injection import inject, AsyncInjector, Injector, AsyncInjectable, Injectable, InjectionKey, dependency_quote, is_obj_ready
@@ -20,6 +23,21 @@ from .setup_tasks import SetupTaskMixin, setup_task
 from . import sh, machine
 from .utils import memoproperty, when_needed
 from pathlib import Path
+
+
+__all__ = []
+
+#: Locations searched for an SFTP server, with the container-mounted fallback last.
+sftp_server_locations = (
+    '/usr/lib/openssh/sftp-server',
+    '/usr/lib/sftp-server',
+    '/usr/libexec/openssh/sftp-server',
+    '/usr/libexec/gesftpserver',
+    '/usr/lib/carthage-sftp-server',
+)
+
+
+__all__ += ['sftp_server_locations']
 
 
 @dataclasses.dataclass
@@ -252,6 +270,9 @@ class SshAgent(Injectable):
         ssh_config_text = f'''
 UserKnownHostsFile {config_layout.state_dir}/ssh_known_hosts
         '''
+        # In a rootless user namespace the system ssh_config would be
+        # unreadable (owned by an unmapped uid); SshMountFixup makes it
+        # readable by bind mounting a self-owned copy over /etc/ssh.
         if os.path.exists('/etc/ssh/ssh_config'):
             ssh_config_text += 'Include /etc/ssh/ssh_config\n'
         if os.path.exists(os.path.expanduser('~/.ssh/config')):
@@ -276,6 +297,106 @@ UserKnownHostsFile {config_layout.state_dir}/ssh_known_hosts
 
 
 ssh_agent = when_needed(SshAgent)
+
+
+def _in_rootless_namespace():
+    '''True if we are uid 0 in a user namespace in which that uid 0 maps to a
+    non-root host uid -- i.e. the "root" of a rootless environment such as
+    ``podman unshare``.  There, files owned by the host's real root (such as
+    ``/etc/ssh/ssh_config``) appear to be owned by an unmapped uid, which ssh
+    refuses to read, reporting "Bad owner or permissions".
+    '''
+    if os.getuid() != 0:
+        return False
+    try:
+        with open('/proc/self/uid_map') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 3 and parts[0] == '0':
+                    return parts[1] != '0'
+    except OSError:
+        return False
+    return False
+
+
+class SshMountFixup(Injectable):
+    '''Make the system ssh config readable inside a rootless user namespace.
+
+    In such a namespace (for example ``podman unshare``) the host's real root
+    maps to an unmapped uid, so ``/etc/ssh/ssh_config`` appears to be owned by
+    neither root nor the current user and ssh refuses it with "Bad owner or
+    permissions".  This makes a copy of the readable parts of ``/etc/ssh``
+    (the ssh host keys are unreadable there and are skipped) and bind mounts
+    the copy over ``/etc/ssh`` so that ssh sees files owned by the namespace
+    root.  Because the copy is mounted at the same path, absolute ``Include``
+    references (such as ``/etc/ssh/ssh_config.d/*.conf``) resolve within it
+    without rewriting.
+
+    This is a no-op unless :func:`_in_rootless_namespace` is true.  The owning
+    injector calls :meth:`close` on shutdown, which removes the mount and the
+    temporary directory.
+    '''
+
+    def __init__(self):
+        self.mounted = False
+        self.tmpdir = None
+        if not _in_rootless_namespace() or not os.path.isdir('/etc/ssh'):
+            return
+        self.tmpdir = tempfile.mkdtemp(prefix='carthage-etc-ssh-')
+        try:
+            self._copy('/etc/ssh', self.tmpdir)
+            subprocess.run(['mount', '--bind', self.tmpdir, '/etc/ssh'], check=True)
+        except BaseException:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.tmpdir = None
+            raise
+        self.mounted = True
+
+    def _copy(self, src_dir, dst_dir, root_real=None, seen=None):
+        '''Recursively copy the readable entries of *src_dir* into *dst_dir*.
+
+        Symlinks are followed only while they stay within the original
+        ``/etc/ssh`` tree (they never escape it).  Entries that cannot be read
+        (such as the ssh host keys) are skipped.
+        '''
+        if root_real is None:
+            root_real = os.path.realpath(src_dir)
+        if seen is None:
+            seen = set()
+        real = os.path.realpath(src_dir)
+        if real in seen:
+            return
+        seen.add(real)
+        os.makedirs(dst_dir, exist_ok=True)
+        for name in os.listdir(src_dir):
+            src = os.path.join(src_dir, name)
+            dst = os.path.join(dst_dir, name)
+            if os.path.islink(src):
+                tgt = os.path.realpath(src)
+                if tgt != root_real and not tgt.startswith(root_real + os.sep):
+                    continue  # symlink escapes /etc/ssh
+                src = tgt
+            if os.path.isdir(src):
+                self._copy(src, dst, root_real, seen)
+            else:
+                try:
+                    with open(src, 'rb'):
+                        pass
+                except OSError:
+                    continue  # unreadable, e.g. a host key
+                shutil.copy2(src, dst)
+
+    def close(self, canceled_futures=None):
+        if self.mounted:
+            with contextlib.suppress(Exception):
+                subprocess.run(['umount', '/etc/ssh'])
+            self.mounted = False
+        if self.tmpdir:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.tmpdir = None
+
+
+ssh_mount_fixup = when_needed(SshMountFixup)
 
 def ssh_user_addr(machine):
     '''Returns a string like ``root@test.example.com`` from a model
@@ -310,6 +431,7 @@ def ssh_handle_jump_host(jump_host):
     except AttributeError:
         raise AttributeError(f'{jump_host!r} is not a valid jump host')
             
-__all__ = ('SshKey', 'ssh_agent', 'SshAgent', 'RsyncPath', 'rsync',
+__all__ += ('SshKey', 'ssh_agent', 'SshAgent', 'RsyncPath', 'rsync',
+           'ssh_mount_fixup', 'SshMountFixup',
            'ssh_user_addr', 'ssh_handle_jump_host',
            )

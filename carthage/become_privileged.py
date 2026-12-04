@@ -1,4 +1,4 @@
-# Copyright (C)  2024, 2025, Hadron Industries, Inc.
+# Copyright (C)  2024, 2025, 2026, Hadron Industries, Inc.
 # Carthage is free software; you can redistribute it and/or modify
 # it under the terms of the GNU Lesser General Public License version 3
 # as published by the Free Software Foundation. It is distributed
@@ -13,17 +13,9 @@ import typing
 import carthage.machine
 from . import machine, sh
 from .utils import memoproperty
-from .ssh import SshAgent
+from .ssh import SshAgent, sftp_server_locations
 
 __all__ = []
-
-#: List of sftp-server locations
-sftp_server_locations = (
-    '/usr/lib/sftp-server',
-    '/usr/libexec/openssh/sftp-server',
-    '/usr/libexec/gesftpserver',
-    '/usr/lib/carthage-sftp-server', #See podman_sftp_server_mount
-    )
 
 def SFTP_SERVER_COMMAND(prefix):
     return f"cd /; for sftp in {' '.join(sftp_server_locations)} ; do test -x $sftp && exec {prefix} $sftp; done"
