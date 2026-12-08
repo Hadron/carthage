@@ -28,6 +28,118 @@ from carthage.machine import FilesystemCustomization
 import carthage.sh
 from carthage.pytest import *
 
+@pytest.mark.parametrize('fail_probe', [False, True])
+def test_remote_podman_service_lifecycle(monkeypatch, tmp_path, fail_probe, loop):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from carthage.podman import container_host as module
+
+    async def exercise():
+        events = []
+
+        @asynccontextmanager
+        async def socket_service(factory, *, user, stderr):
+            assert factory(Path('/guest/service.sock')) == [
+                'podman', 'system', 'service', '--timeout', '900',
+                'unix:///guest/service.sock']
+            assert user == 'poduser'
+            stderr(b'diagnostic')
+            events.append('enter')
+            endpoint = tmp_path/'service.sock'
+            endpoint.touch()
+            try:
+                yield endpoint
+            finally:
+                endpoint.unlink(missing_ok=True)
+                events.append('exit')
+
+        async def ready():
+            pass
+
+        async def probe(*args):
+            assert args == (f'--url=unix://{tmp_path/"service.sock"}', 'info')
+            if fail_probe:
+                raise RuntimeError('probe failed')
+
+        monkeypatch.setattr(module.sh, 'podman', probe)
+        host = object.__new__(module.RemotePodmanHost)
+        host.machine = SimpleNamespace(name='test', socket_service=socket_service,
+                                       async_become_ready=ready, start_machine=ready)
+        host.user = 'poduser'
+        host._operation_lock = asyncio.Lock()
+        host._service_stack = None
+        host.local_socket = None
+        if fail_probe:
+            with pytest.raises(RuntimeError, match='probe failed'):
+                await host.start_container_host()
+        else:
+            await asyncio.gather(host.start_container_host(), host.start_container_host())
+            assert events == ['enter']
+            await host.stop_container_host()
+            await host.stop_container_host()
+        assert events == ['enter', 'exit']
+        assert host.local_socket is None
+        assert host._service_stack is None
+
+    loop.run_until_complete(exercise())
+
+
+@pytest.mark.parametrize('user', ['root', 'poduser'])
+@pytest.mark.parametrize('resource', ['container', 'volume'])
+def test_remote_podman_filesystem_stream(monkeypatch, user, resource, loop):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from carthage.podman import container_host as module
+
+    async def exercise():
+        events = []
+        prefix = ['podman', 'unshare'] if user != 'root' else []
+        arguments = (resource, 'mount', 'name with spaces;literal')
+
+        async def run_command(*args, _user):
+            assert list(args) == [*prefix, 'podman', *arguments]
+            assert _user == user
+            return SimpleNamespace(stdout=b'/guest/storage/resource\n')
+
+        @asynccontextmanager
+        async def command_stream(command, *, user, stderr):
+            assert user == host.user
+            assert command[:len(prefix)] == prefix
+            assert command[len(prefix):len(prefix)+2] == ['sh', '-c']
+            assert 'podman "$@" >/dev/null || exit;' in command[len(prefix)+2]
+            assert command[-3:] == list(arguments)
+            events.append('stream enter')
+            try:
+                yield 'stream'
+            finally:
+                events.append('stream exit')
+
+        @asynccontextmanager
+        async def filesystem_from_stream(stream):
+            assert stream == 'stream'
+            events.append('mount enter')
+            try:
+                yield Path('/controller/mount')
+            finally:
+                events.append('mount exit')
+
+        host = object.__new__(module.RemotePodmanHost)
+        host.machine = SimpleNamespace(run_command=run_command, command_stream=command_stream)
+        host.user = user
+        async def start():
+            pass
+        host.start_container_host = start
+        monkeypatch.setattr(module.carthage.machine, 'filesystem_from_stream',
+                            filesystem_from_stream, raising=False)
+        with pytest.raises(RuntimeError, match='caller failed'):
+            async with host.filesystem_access(*arguments) as path:
+                assert path == Path('/controller/mount/guest/storage/resource')
+                raise RuntimeError('caller failed')
+        assert events == ['stream enter', 'mount enter', 'mount exit', 'stream exit']
+
+    loop.run_until_complete(exercise())
+
+
 state_dir = Path(__file__).parent.joinpath("test_state")
 
 
@@ -351,7 +463,14 @@ async def test_container_ssh(ainjector):
 
 @async_test
 async def test_socket_forward(ainjector, monkeypatch):
-    l = await ainjector(podman_layout)
+    class PrivilegedContainer(BecomePrivilegedMixin, PodmanContainer):
+        pass
+
+    class SocketLayout(podman_layout):
+        class ssh_test(podman_layout.ssh_test):
+            add_provider(machine_implementation_key, dependency_quote(PrivilegedContainer))
+
+    l = await ainjector(SocketLayout)
     ainjector = l.ainjector
     machine = l.ssh_test.machine
     await ainjector.get_instance_async(SshKey)
@@ -362,7 +481,7 @@ async def test_socket_forward(ainjector, monkeypatch):
             await machine.container_exec('apt', 'update')
             await machine.container_exec(
                 'apt', '-y', '--no-install-recommends', 'install',
-                'openssh-server', 'socat')
+                'openssh-server', 'socat', 'sudo', 'acl', 'procps')
             await machine.apply_customization(SshAuthorizedKeyCustomizations)
             try:
                 await machine.container_exec('mkdir', '/run/sshd')
@@ -372,6 +491,53 @@ async def test_socket_forward(ainjector, monkeypatch):
             await machine.container_exec('/usr/sbin/sshd')
             with TestTiming(400):
                 await machine.ssh_online()
+            diagnostics = []
+            async with machine.command_stream(
+                    ['sh', '-c', 'printf stream-diagnostic >&2; exec cat'],
+                    stderr=diagnostics.append) as stream:
+                payload = bytes(range(256))
+                os.write(stream.write_fd, payload)
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(os.read, stream.read_fd, len(payload)), 10)
+                assert result == payload
+            assert b''.join(diagnostics) == b'stream-diagnostic'
+            async with machine.command_stream(['id', '-un'], user='nobody') as stream:
+                assert (await asyncio.to_thread(os.read, stream.read_fd, 128)).strip() == b'nobody'
+            with pytest.raises(carthage.sh.ErrorReturnCode_7):
+                async with machine.command_stream(['sh', '-c', 'exit 7']) as stream:
+                    assert await asyncio.to_thread(os.read, stream.read_fd, 1) == b''
+            async with machine.command_stream(
+                    ['sh', '-c', 'printf ready; cat >/dev/null; touch /tmp/carthage-stream-eof'],
+                    user='nobody') as stream:
+                assert await asyncio.to_thread(os.read, stream.read_fd, 5) == b'ready'
+            await machine.container_exec('test', '-f', '/tmp/carthage-stream-eof')
+            from carthage.machine import filesystem_from_stream
+            async with machine.command_stream(['/usr/lib/openssh/sftp-server']) as stream:
+                async with filesystem_from_stream(stream) as root:
+                    marker = root/'tmp'/'carthage-stream-marker'
+                    marker.write_bytes(b'passive-sftp-\x00\xff')
+                    assert marker.read_bytes() == b'passive-sftp-\x00\xff'
+                    marker.unlink()
+            await machine.container_exec('mkdir', '-p', '-m700', '/run/user/0')
+            for service_user in ('root', 'nobody'):
+                service_diagnostics = []
+                guest_sockets = []
+                def service_command(path):
+                    guest_sockets.append(path)
+                    return ['sh', '-c', 'test -t 0 && test "$(id -un)" = "$2" && exec socat -d -d "$1" EXEC:cat', 'carthage-service', f'UNIX-LISTEN:{path},fork', service_user]
+                async with machine.socket_service(
+                        service_command, user=service_user, stderr=service_diagnostics.append) as service_socket:
+                    for payload in (b'first', b'\x00\xffsecond'):
+                        with socket.socket(socket.AF_UNIX) as connection:
+                            connection.settimeout(10)
+                            connection.connect(str(service_socket))
+                            connection.sendall(payload)
+                            assert connection.recv(len(payload)) == payload
+                assert not service_socket.exists()
+                remaining = await machine.container_exec(
+                    'pgrep', '-a', '-f', str(guest_sockets[0]), _ok_code=[0, 1])
+                assert remaining.stdout == b'', (remaining.stdout, b''.join(service_diagnostics))
+                assert service_diagnostics and all(isinstance(chunk, bytes) for chunk in service_diagnostics)
             # Run the echo service in the background.  container_exec with
             # _bg returns a coroutine that would not complete while socat keeps
             # running, so schedule it and cancel it when we are done.
