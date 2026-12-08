@@ -877,8 +877,19 @@ class Machine(NetworkedMixin, AsyncInjectable, SshMixin):
             stack.push_async_callback(stop_stream)
             remote.close()
             yield MachineCommandStream(local.fileno(), local.fileno())
-            if not process.process.is_alive()[0]:
-                await process
+            # Close the command's stdin so EOF-sensitive commands can finish,
+            # then wait briefly for the process to exit so its exit status is
+            # surfaced.  A short process death can lag delivery of stream EOF,
+            # so this uses wait(timeout), which re-polls, instead of a single
+            # liveness check.  Commands that ignore stdin EOF pass the timeout;
+            # the bounded cleanup below releases the transport.
+            with contextlib.suppress(OSError):
+                local.shutdown(socket.SHUT_WR)
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, process.wait, 1)
+            except sh.TimeoutException:
+                pass
         finally:
             remote.close()
             with contextlib.suppress(OSError):

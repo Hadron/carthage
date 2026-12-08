@@ -524,15 +524,26 @@ async def test_socket_forward(ainjector, monkeypatch):
                 guest_sockets = []
                 def service_command(path):
                     guest_sockets.append(path)
-                    return ['sh', '-c', 'test -t 0 && test "$(id -un)" = "$2" && exec socat -d -d "$1" EXEC:cat', 'carthage-service', f'UNIX-LISTEN:{path},fork', service_user]
-                async with machine.socket_service(
-                        service_command, user=service_user, stderr=service_diagnostics.append) as service_socket:
-                    for payload in (b'first', b'\x00\xffsecond'):
-                        with socket.socket(socket.AF_UNIX) as connection:
-                            connection.settimeout(10)
-                            connection.connect(str(service_socket))
-                            connection.sendall(payload)
-                            assert connection.recv(len(payload)) == payload
+                    # Each failed precondition announces itself on stderr so
+                    # a startup failure identifies which check failed.
+                    return ['sh', '-c',
+                            'test -t 0 || { echo "service: stdin is not a tty" >&2; exit 1; }; '
+                            'test "$(id -un)" = "$2" || { echo "service: running as $(id -un), expected $2" >&2; exit 1; }; '
+                            'exec socat -d -d "$1" EXEC:cat',
+                            'carthage-service', f'UNIX-LISTEN:{path},fork', service_user]
+                try:
+                    async with machine.socket_service(
+                            service_command, user=service_user, stderr=service_diagnostics.append) as service_socket:
+                        for payload in (b'first', b'\x00\xffsecond'):
+                            with socket.socket(socket.AF_UNIX) as connection:
+                                connection.settimeout(10)
+                                connection.connect(str(service_socket))
+                                connection.sendall(payload)
+                                assert connection.recv(len(payload)) == payload
+                except BaseException:
+                    print(f'socket service diagnostics ({service_user}):',
+                          b''.join(service_diagnostics))
+                    raise
                 assert not service_socket.exists()
                 remaining = await machine.container_exec(
                     'pgrep', '-a', '-f', str(guest_sockets[0]), _ok_code=[0, 1])
