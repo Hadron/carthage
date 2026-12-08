@@ -53,8 +53,9 @@ jobs:
       image: ${{matrix.image}}
       options: --privileged
     strategy:
+      fail-fast: false
       matrix:
-        image: ['debian:bookworm', 'debian:unstable']
+        image: ['debian:bookworm', 'debian:trixie', 'debian:unstable']
         prefer_pip: [false, true]
         
 
