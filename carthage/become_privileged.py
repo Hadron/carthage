@@ -7,6 +7,8 @@
 # LICENSE for details.
 
 import asyncio
+import contextlib
+from pathlib import Path
 import os
 import shlex
 import typing
@@ -44,6 +46,47 @@ class BecomePrivilegedMixin(machine.Machine):
             return []
         else:
             return ['sudo', '-u', user]
+
+    def _ssh_command_args(self, command, user):
+        argv = super()._ssh_command_args(command, self.ssh_login_user)
+        return self.become_privileged_command(user) + argv
+
+    @contextlib.asynccontextmanager
+    async def _ssh_service_directory(self, user):
+        if user == self.ssh_login_user:
+            async with super()._ssh_service_directory(user) as path:
+                yield path
+            return
+        if any(c in self.ssh_login_user for c in ':,\n\r'):
+            raise ValueError('ssh_login_user cannot be represented in a socket ACL')
+        parent = Path('/run/carthage/socket_services')
+        await self.run_command('mkdir', '-p', '-m755', parent.parent, parent, _user='root')
+        user_directory = parent/user
+        await self.run_command('mkdir', '-p', '-m711', user_directory, _user='root')
+        await self.run_command('chown', user, user_directory, _user='root')
+        directory = str(await self.run_command(
+            'mktemp', '-d', str(user_directory/'service.XXXXXXXX'), _user=user)).strip()
+        try:
+            # No default (inheritance) ACL: fuse-overlayfs, which podman
+            # selects when its backing storage is itself overlay, breaks
+            # socket creation in directories carrying default ACLs.  The
+            # socket's own ACL is set in _ssh_service_ready instead.
+            await self.run_command(
+                'setfacl', '-m',
+                f'user:{self.ssh_login_user}:rwx',
+                directory, _user=user)
+            yield Path(directory)/'socket'
+        finally:
+            await self.run_command('rm', '-rf', '--', directory, _user=user)
+
+    async def _ssh_service_ready(self, path, user):
+        if user != self.ssh_login_user:
+            # The socket does not inherit access for the ssh login user
+            # (there is no default ACL on the service directory), so
+            # grant it explicitly.
+            await self.run_command(
+                'setfacl', '-m', f'user:{self.ssh_login_user}:rw', str(path),
+                _user=user)
 
     async def run_command(self, *args, _bg=True, _bg_exc=False, _user=None,
                           **kwargs):

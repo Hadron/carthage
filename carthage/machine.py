@@ -10,6 +10,8 @@ from __future__ import annotations
 import abc
 import asyncio
 import contextlib
+import dataclasses
+import socket
 import os
 import os.path
 import shlex
@@ -26,6 +28,120 @@ import carthage.ssh
 from .setup_tasks import SetupTaskMixin, setup_task, TaskWrapperBase, TaskInspector, PathMixin
 import logging
 logger = logging.getLogger("carthage")
+
+
+__all__ = []
+
+MachineCommandArgs = typing.Sequence[str | os.PathLike[str]]
+
+__all__ += ['MachineCommandArgs']
+
+
+@dataclasses.dataclass(frozen=True)
+class MachineCommandStream:
+    """Borrowed command descriptors, valid within the command_stream context.
+
+    read_fd reads command stdout and write_fd writes command stdin.  They may
+    refer to the same full-duplex socket.  Consumers must finish using the
+    descriptors before the context exits and must not close the borrowed fds.
+    """
+
+    read_fd: int
+    write_fd: int
+
+
+__all__ += ['MachineCommandStream']
+
+
+class _MachineDiagnosticSink:
+    def __init__(self, callback):
+        self.callback = callback
+
+    def write(self, data):
+        if self.callback is not None:
+            self.callback(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.callback = None
+
+
+# The asyncio loop only weakly references tasks; retain detached cleanup until done.
+_machine_transport_cleanups = set()
+
+
+async def _machine_transport_cleanup(awaitable):
+    async def finish():
+        try:
+            await awaitable
+        except Exception:
+            logger.warning('Machine transport cleanup failed', exc_info=True)
+    task = asyncio.create_task(finish())
+    _machine_transport_cleanups.add(task)
+    task.add_done_callback(_machine_transport_cleanups.discard)
+    caller = asyncio.current_task()
+    if caller is None or not caller.cancelling():
+        await asyncio.shield(task)
+
+
+async def _stop_machine_transport_process(process, *, graceful=False):
+    if not graceful and process.process.is_alive()[0]:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+    task = asyncio.ensure_future(process)
+    try:
+        await asyncio.wait_for(asyncio.shield(task), 5)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        with contextlib.suppress(sh.ErrorReturnCode):
+            await task
+    except sh.ErrorReturnCode:
+        pass
+
+
+@contextlib.asynccontextmanager
+async def filesystem_from_stream(stream: MachineCommandStream):
+    """Mount an SFTP command stream using passive sshfs and yield its local root.
+
+    The stream's context must enclose this context.  The mount and local sshfs
+    process are released on exit; remote command ownership stays with the caller.
+    """
+    path = Path(tempfile.mkdtemp(prefix='carthage-sshfs-'))
+    process = None
+    try:
+        process = sh.sshfs('-f', '-opassive', 'machine:/', str(path),
+                           _in=stream.read_fd, _out=stream.write_fd,
+                           _tty_in=False, _tty_out=False, _bg=True, _bg_exc=False)
+        for _ in range(100):
+            if not process.process.is_alive()[0]:
+                await process
+                raise RuntimeError('sshfs exited before mounting')
+            if os.path.ismount(path):
+                break
+            await asyncio.sleep(.1)
+        else:
+            raise TimeoutError('sshfs did not mount')
+        yield path
+    finally:
+        async def cleanup():
+            try:
+                if os.path.ismount(path):
+                    await sh.fusermount3('-uz', str(path), _bg=True, _bg_exc=False)
+            finally:
+                try:
+                    if process is not None:
+                        await _stop_machine_transport_process(process)
+                finally:
+                    if not os.path.ismount(path):
+                        path.rmdir()
+        await _machine_transport_cleanup(cleanup())
+
+
+__all__ += ['filesystem_from_stream']
 
 
 class MachineRunning:
@@ -636,6 +752,155 @@ class Machine(NetworkedMixin, AsyncInjectable, SshMixin):
             _bg=_bg, _bg_exc=_bg_exc, **kwargs)
 
 
+    def _ssh_command_args(self, command, user):
+        if user != self.ssh_login_user:
+            raise ValueError('SSH command user differs from ssh_login_user; use BecomePrivilegedMixin')
+        if isinstance(command, (str, bytes)) or not command:
+            raise TypeError('command must be a nonempty argument sequence')
+        return [os.fspath(arg) for arg in command]
+
+    @contextlib.asynccontextmanager
+    async def _ssh_service_directory(self, user):
+        self._ssh_command_args(['true'], user)
+        directory = str(await self.run_command(
+            'sh', '-c', 'mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/carthage-service.XXXXXXXX"',
+            _user=user)).strip()
+        try:
+            yield Path(directory)/'socket'
+        finally:
+            await self.run_command('rm', '-rf', '--', directory, _user=user)
+
+    async def _ssh_service_ready(self, path, user):
+        pass
+
+    @contextlib.asynccontextmanager
+    async def socket_service(self, command: typing.Callable[[Path], MachineCommandArgs], *,
+                             user: str | None = None,
+                             stderr: typing.Callable[[bytes], None] | None = None):
+        """Run a foreground command serving a Unix socket and yield its local path.
+
+        command receives an absolute guest socket path and returns argv.  user
+        defaults to runas_user.  Each local connection opens an independent guest
+        connection.  Entry establishes socket availability, not protocol readiness.
+        The context owns the local transport and temporary socket resources.
+        SSH uses a remote PTY, whose hangup normally stops the foreground service.
+        Remote teardown is best effort: network failures can delay it.  Services
+        should enforce an idle timeout to bound abandoned service lifetimes.
+
+        stderr receives diagnostic bytes from command stdout/stderr in arbitrary
+        chunks; callbacks must return promptly.  Transport implementations document
+        limitations on diagnostic delivery.  SSH merges remote stdout/stderr
+        through the PTY (including terminal newline processing).
+        """
+        user = self.runas_user if user is None else user
+        stack = contextlib.AsyncExitStack()
+        sink = _MachineDiagnosticSink(stderr) if stderr is not None else None
+        try:
+            await stack.enter_async_context(self.machine_running(ssh_online=True))
+            path = await stack.enter_async_context(self._ssh_service_directory(user))
+            args = command(path)
+            if isinstance(args, (str, bytes)) or not args:
+                raise TypeError('command must be a nonempty argument sequence')
+            argv = self._ssh_command_args(args, user)
+            process = self.ssh('-tt', 'cd / && exec ' + shlex.join(argv),
+                               _out=sink, _err=sink,
+                               _tty_in=False, _tty_out=False, _bg=True, _bg_exc=False)
+            stack.push_async_callback(_stop_machine_transport_process, process)
+            for _ in range(100):
+                if not process.process.is_alive()[0]:
+                    await process
+                    raise RuntimeError('Socket service exited before creating its socket')
+                try:
+                    await self.run_command('test', '-S', str(path), _user=user)
+                    break
+                except sh.ErrorReturnCode:
+                    await asyncio.sleep(.1)
+            else:
+                raise TimeoutError('Socket service did not create its socket')
+            await self._ssh_service_ready(path, user)
+            local = await stack.enter_async_context(self.socket_forward(path, user=self.ssh_login_user))
+            async def watch_service():
+                while process.process.is_alive()[0]:
+                    await asyncio.sleep(.1)
+                local.unlink(missing_ok=True)
+            watcher = asyncio.create_task(watch_service())
+            async def stop_watcher():
+                watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher
+            stack.push_async_callback(stop_watcher)
+            yield local
+            if not process.process.is_alive()[0]:
+                await process
+                raise RuntimeError('Socket service exited unexpectedly')
+        finally:
+            try:
+                await _machine_transport_cleanup(stack.aclose())
+            finally:
+                if sink is not None:
+                    sink.close()
+
+    @contextlib.asynccontextmanager
+    async def command_stream(self, command: MachineCommandArgs, *, user: str | None = None,
+                             stderr: typing.Callable[[bytes], None] | None = None):
+        """Run argv as user and expose its stdin/stdout as a connected byte stream.
+
+        user defaults to runas_user.  Yield borrowed MachineCommandStream file
+        descriptors suitable for child stdin/stdout, without a terminal.  Consumers
+        must finish before leaving the context.  stderr receives separate diagnostic
+        byte chunks where supported; callbacks must return promptly.
+
+        Context exit closes command stdin, allowing EOF-sensitive commands to
+        finish, then releases the local transport after a bounded grace period.
+        It does not guarantee termination of commands that ignore EOF.
+        Observable nonzero command exit raises on normal context exit.  Transport
+        implementations document half-close and remote exit-status limitations.
+        """
+        user = self.runas_user if user is None else user
+        self._ssh_command_args(command, user)
+        local, remote = socket.socketpair()
+        sink = _MachineDiagnosticSink(stderr) if stderr is not None else None
+        process = None
+        stack = contextlib.AsyncExitStack()
+        try:
+            await stack.enter_async_context(self.machine_running(ssh_online=True))
+            argv = self._ssh_command_args(command, user)
+            process = self.ssh('-T', 'cd / && exec ' + shlex.join(argv),
+                               _in=remote.fileno(), _out=remote.fileno(), _err=sink,
+                               _tty_in=False, _tty_out=False, _bg=True, _bg_exc=False)
+            async def stop_stream():
+                # sh duplicates descriptors; close the write half explicitly so
+                # the SSH input helper sees EOF before waiting for remote exit.
+                with contextlib.suppress(OSError):
+                    local.shutdown(socket.SHUT_WR)
+                await _stop_machine_transport_process(process, graceful=True)
+            stack.push_async_callback(stop_stream)
+            remote.close()
+            yield MachineCommandStream(local.fileno(), local.fileno())
+            # Close the command's stdin so EOF-sensitive commands can finish,
+            # then wait briefly for the process to exit so its exit status is
+            # surfaced.  A short process death can lag delivery of stream EOF,
+            # so this uses wait(timeout), which re-polls, instead of a single
+            # liveness check.  Commands that ignore stdin EOF pass the timeout;
+            # the bounded cleanup below releases the transport.
+            with contextlib.suppress(OSError):
+                local.shutdown(socket.SHUT_WR)
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, process.wait, 1)
+            except sh.TimeoutException:
+                pass
+        finally:
+            remote.close()
+            with contextlib.suppress(OSError):
+                local.shutdown(socket.SHUT_WR)
+            try:
+                await _machine_transport_cleanup(stack.aclose())
+            finally:
+                local.close()
+            if sink is not None:
+                sink.close()
+
     @contextlib.asynccontextmanager
     async def socket_forward(self, path, user=None):
         '''Return an async context exposing a remote Unix stream socket locally.
@@ -1073,7 +1338,7 @@ def disk_config_from_model(model, default_disk_config):
         yield from default_disk_config
 
 
-__all__ = ['AbstractMachineModel',
+__all__ += ['AbstractMachineModel',
            'ssh_origin',
            'ssh_jump_host',
            'Machine', 'MachineRunning', 'BareMetalMachine',

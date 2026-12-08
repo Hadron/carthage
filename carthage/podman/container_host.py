@@ -18,8 +18,6 @@ import os.path
 from pathlib import Path
 import tempfile
 import shutil
-import shlex
-import uuid
 import dateutil.parser
 import carthage.machine
 from carthage.dependency_injection import *
@@ -32,8 +30,6 @@ from ..oci import *
 __all__ = []
 
 logger = logging.getLogger('carthage.podman')
-
-CARTHAGE_SOCKET_DIRECTORY = Path('/var/lib/carthage/podman_sockets')
 
 class PodmanContainerHost(AsyncInjectable):
 
@@ -226,11 +222,9 @@ class RemotePodmanHost(PodmanContainerHost):
             user = machine.runas_user
         self.user = user
         self._operation_lock = asyncio.Lock()
-        self.process = None
+        self._service_stack = None
         self.local_socket = None
-        self.sshfs_context = SshfsContext(
-            self.machine.config_layout.state_dir,
-            f'sshfs_{self.machine.name}_{self.user}_')
+        self._close_task = None
 
     def __repr__(self):
         try:
@@ -246,130 +240,66 @@ class RemotePodmanHost(PodmanContainerHost):
 
     async def start_container_host(self, start_machine:bool = True):
         machine = self.machine
-        if self.local_socket:
+        if self.local_socket and self.local_socket.exists():
             return True
         async with self._operation_lock:
             # socket may have been set up while we waited for the lock
-            if self.local_socket:
+            if self.local_socket and self.local_socket.exists():
                 return self.local_socket
+            stale = self._service_stack
+            self._service_stack = None
+            self.local_socket = None
+            if stale is not None:
+                with contextlib.suppress(sh.ErrorReturnCode, RuntimeError):
+                    await stale.aclose()
             await machine.async_become_ready()
             if start_machine:
                 await machine.start_machine()
             else: return await machine.is_machine_running()
-            if machine._ssh_online_required:
-                await machine.ssh_online()
-            become_privileged_command = []
-            if hasattr(machine, 'become_privileged_command'):
-                become_privileged_command = machine.become_privileged_command(self.user)
-            #xxx we should probe for home directory
-            if self.user == 'root':
-                home_directory = '/root'
-            else:
-                home_directory = '/home/'+self.user
-            if become_privileged_command:
-                assert ':' not in machine.ssh_login_user
-                await machine.run_command(
-                    'mkdir',
-                    '-m755',
-                    '-p',
-                    CARTHAGE_SOCKET_DIRECTORY.parent,
-                    _user='root')
-                await machine.run_command(
-                    'mkdir',
-                    '-m755',
-                    '-p',
-                    CARTHAGE_SOCKET_DIRECTORY,
-                    _user='root')
-                await machine.run_command(
-                    'mkdir',
-                    '-m711',
-                    '-p',
-                    CARTHAGE_SOCKET_DIRECTORY/self.user,
-                    _user='root')
-                await machine.run_command(
-                    'chown', self.user,
-                    CARTHAGE_SOCKET_DIRECTORY/self.user,
-                    _user='root')
-                await machine.run_command(
-                    'mkdir',
-                    '-m700',
-                    '-p',
-                    CARTHAGE_SOCKET_DIRECTORY/self.user/machine.ssh_login_user,
-                    _user=self.user)
-                await machine.run_command(
-                    'setfacl', '-m',
-                    f'default:user:{machine.ssh_login_user}:rwx,user:{machine.ssh_login_user}:rwx',
-                    CARTHAGE_SOCKET_DIRECTORY/self.user/machine.ssh_login_user,
-                    _user=self.user)
-                socket_directory = CARTHAGE_SOCKET_DIRECTORY/self.user/machine.ssh_login_user
-            else:
-                socket_directory = home_directory+'/.carthage/podman_sockets'
-                await machine.run_command(
-                    'mkdir', '-p', socket_directory,
-                    _user=self.user)
-            socket = str(socket_directory)+'/'+str(uuid.uuid4())
-            config = machine.injector(ConfigLayout)
-            state_dir = Path(config.state_dir)
-            local_socket = state_dir/'local_podman_sockets'/machine.name
-            local_socket.parent.mkdir(exist_ok=True, parents=True)
-            with contextlib.suppress(OSError):
-                local_socket.unlink()
-            self.process = machine.ssh(
-                f'-L{local_socket}:{socket}',
-                'cd / &&',
-                    *become_privileged_command,
-                    'podman', 'system', 'service',
-                    '--timeout', '900',
-                    f'unix://{socket}',
-                _out=self.out_cb,
-                _err_to_out=True,
-                _bg=True, _bg_exc=False,
-                _done=self.process_done)
-            logger.debug('%r waiting for podman socket', self)
-            for i in range(5):
-                try:
-                    if become_privileged_command:
-                        await machine.run_command(
-                            'chmod', 'g+rw',
-                            socket, _user=self.user)
-                    await sh.podman(
-                        '--url=unix://'+str(local_socket),
-                        'info')
-                    logger.info('%r is ready', self)
-                    break
-                except sh.ErrorReturnCode:
-                    await asyncio.sleep(0.5)
-            else:
-                raise TimeoutError('container host failed to become ready')
-
+            stack = contextlib.AsyncExitStack()
+            try:
+                local_socket = await stack.enter_async_context(machine.socket_service(
+                    lambda path: ['podman', 'system', 'service', '--timeout', '900',
+                                  f'unix://{path}'],
+                    user=self.user, stderr=self.out_cb))
+                logger.debug('%r waiting for podman socket', self)
+                for i in range(5):
+                    try:
+                        await sh.podman('--url=unix://'+str(local_socket), 'info')
+                        logger.info('%r is ready', self)
+                        break
+                    except sh.ErrorReturnCode:
+                        await asyncio.sleep(0.5)
+                else:
+                    raise TimeoutError('container host failed to become ready')
+            except BaseException:
+                await stack.aclose()
+                raise
+            self._service_stack = stack
             self.local_socket = local_socket
             return True
 
-
     async def stop_container_host(self):
         async with self._operation_lock:
-            if self.process is not None:
-                self.process.terminate()
-                self.local_socket = None
-                self.process = None
+            stack = self._service_stack
+            self._service_stack = None
+            self.local_socket = None
+            if stack is not None:
+                await stack.aclose()
 
-    def sshfs_process_factory(self, prefix):
-        async def wrap(sshfs_path):
-            return await become_privileged.sshfs_sftp_finder(
-                machine=self.machine,
-                prefix=shlex.join(prefix),
-                sshfs_path=sshfs_path,
-                become_privileged_command=self.become_privileged_command
-            )
-        return wrap
+    def close(self, canceled_futures=None):
+        if self._service_stack is not None and self._close_task is None:
+            loop = self.ainjector.loop
+            if not loop.is_closed():
+                self._close_task = loop.create_task(self.stop_container_host())
+                if canceled_futures is not None:
+                    canceled_futures.append(self._close_task)
+        super().close(canceled_futures=canceled_futures)
 
     def out_cb(self, data):
+        if isinstance(data, bytes):
+            data = data.decode('utf-8', errors='replace')
         logger.debug('%r: %s', self, data)
-
-    def process_done(self, *args):
-        logger.info('%r: podman terminated', self)
-        self.process = None
-        self.local_socket = None
 
     async def podman(self, *args, _log=True,
                      _bg=True, _bg_exc=False, _fg=False, **kwargs):
@@ -404,29 +334,22 @@ class RemotePodmanHost(PodmanContainerHost):
 
     @contextlib.asynccontextmanager
     async def filesystem_access(self, *args):
-        prefix = []
-        if self.user != 'root':
-            prefix =['podman', 'unshare']
+        await self.start_container_host()
+        prefix = ['podman', 'unshare'] if self.user != 'root' else []
         res = await self.machine.run_command(
-            *prefix,
-            'podman',
-            *args)
-        remote_path_str = str(res.stdout, 'utf-8').strip()
-        remote_path_str = os.path.relpath(remote_path_str,'/')
-        async with filesystem_access_core(
-                self.sshfs_context,
-                remote_path_str,
-                sshfs_process_factory=self.sshfs_process_factory(prefix)
-        ) as path:
-            yield path
-
-    @property
-    def become_privileged_command(self):
-        user = self.user
-        machine = self.machine
-        if not hasattr(machine, 'become_privileged_command'):
-            return []
-        return machine.become_privileged_command(user)
+            *prefix, 'podman', *args, _user=self.user)
+        remote_path = Path(res.stdout.decode('utf-8').strip())
+        if not remote_path.is_absolute():
+            raise ValueError(f'Podman returned a non-absolute mount path: {remote_path}')
+        # Mount again inside the SFTP process's namespace: a separate
+        # podman unshare invocation cannot provide its mount namespace.
+        script = ('podman "$@" >/dev/null || exit; '
+                  + become_privileged.SFTP_SERVER_COMMAND(''))
+        command = [*prefix, 'sh', '-c', script, 'carthage-podman-sftp', *args]
+        async with self.machine.command_stream(
+                command, user=self.user, stderr=self.out_cb) as stream:
+            async with carthage.machine.filesystem_from_stream(stream) as root:
+                yield root / remote_path.relative_to('/')
 
     @property
     def extra_args(self):
