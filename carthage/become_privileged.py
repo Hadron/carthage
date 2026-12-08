@@ -67,9 +67,13 @@ class BecomePrivilegedMixin(machine.Machine):
         directory = str(await self.run_command(
             'mktemp', '-d', str(user_directory/'service.XXXXXXXX'), _user=user)).strip()
         try:
+            # No default (inheritance) ACL: fuse-overlayfs, which podman
+            # selects when its backing storage is itself overlay, breaks
+            # socket creation in directories carrying default ACLs.  The
+            # socket's own ACL is set in _ssh_service_ready instead.
             await self.run_command(
                 'setfacl', '-m',
-                f'user:{self.ssh_login_user}:rwx,default:user:{self.ssh_login_user}:rwx',
+                f'user:{self.ssh_login_user}:rwx',
                 directory, _user=user)
             yield Path(directory)/'socket'
         finally:
@@ -77,8 +81,12 @@ class BecomePrivilegedMixin(machine.Machine):
 
     async def _ssh_service_ready(self, path, user):
         if user != self.ssh_login_user:
-            # Socket creators may narrow the inherited ACL mask with their mode.
-            await self.run_command('chmod', 'g+rw', str(path), _user=user)
+            # The socket does not inherit access for the ssh login user
+            # (there is no default ACL on the service directory), so
+            # grant it explicitly.
+            await self.run_command(
+                'setfacl', '-m', f'user:{self.ssh_login_user}:rw', str(path),
+                _user=user)
 
     async def run_command(self, *args, _bg=True, _bg_exc=False, _user=None,
                           **kwargs):
