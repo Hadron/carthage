@@ -7,6 +7,8 @@
 # LICENSE for details.
 
 from __future__ import annotations
+from enum import Enum
+import dataclasses
 import sys
 import asyncio
 import contextlib
@@ -43,6 +45,16 @@ def podman_port_option(p: OciExposedPort):
         res += f'/{p.proto}'
     return res
 
+async def podman_secret_option(ainjector: AsyncInjector, s: PodmanSecret):
+    if s.source:
+        await s.provision(ainjector)
+    res = f'--secret={s.name}'
+    for k in ['type', 'target', 'uid', 'gid', 'mode']:
+        if (v := getattr(s, k, None)) is not None:
+            if hasattr(v, 'value'):
+                v = v.value
+            res = res + f',{k}={v}'
+    return res
 
 async def podman_mount_option(ainjector: AsyncInjector, m: OciMount):
     res = f'--mount=type={m.mount_type}'
@@ -480,6 +492,8 @@ An OCI container implemented using ``podman``.  While it is possible to set up a
             options.append('--pod=' + self.pod.name)
         for m in self.mounts:
             options.append(await podman_mount_option(self.ainjector, m))
+        for secret in self.injector.filter_instantiate(PodmanSecret, ['type', 'target']):
+            options.append(await podman_secret_option(self.ainjector, secret[1]))
         options.extend(self.podman_options)
         return options
 
@@ -1199,6 +1213,55 @@ class ContainerfileImage(OciImage, no_auto_inject=True):
         return options
 
 __all__ += ['ContainerfileImage']
+
+class PodmanSecretType(Enum):
+    mount = 'mount'
+    env = 'env'
+
+@dataclasses.dataclass
+class PodmanSecret(Injectable):
+
+    name: str
+    source: object = None
+
+    type: PodmanSecretType = PodmanSecretType.mount
+    target: str = None
+    uid: str = '0'
+    gid: str = '0'
+    mode: str = '0'
+
+    def default_instance_injection_key(self):
+        return InjectionKey(PodmanSecret, type=self.type, target=self.target)
+
+    @classmethod
+    def default_class_injection_key(self):
+        return InjectionKey(PodmanSecret, type=self.type, target=self.target)
+
+    async def store(self, value):
+        r = await sh.podman('secret', 'exists', self.name, _ok_code=[0, 1], _async=True, _return_cmd=True)
+        if r.exit_code == 0:
+            await sh.podman('secret', 'create', '--replace', self.name, '-', _in=value, _async=True)
+        else:
+            await sh.podman('secret', 'create', self.name, '-', _in=value, _async=True)
+
+    async def provision(self, ainjector):
+        value = await self.source_resolve(ainjector)
+        if not isinstance(value, str):
+            raise ValueError(f'unrecognized secret value: {value}')
+        await self.store(value)
+
+    async def source_resolve(self, ainjector):
+        if self.source is None: return None
+        if isinstance(self.source, str):
+            return self.source
+        elif isinstance(self.source, InjectionKey):
+            return await ainjector.get_instance_async(self.source, self.name)
+        elif callable(self.source):
+            return await ainjector(self.source, ainjector, self.name)
+        else:
+            return self.source
+
+__all__ += ['PodmanSecret']
 
 class PodmanVolume(HasContainerHostMixin, OciManaged):
 
