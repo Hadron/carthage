@@ -450,12 +450,27 @@ An OCI container implemented using ``podman``.  While it is possible to set up a
         except Exception as e:
             raise ValueError(f'Invalid ISO string: {self.container_info["Created"]}')
 
+    async def _validate_mounts(self, image):
+        inspect_result = await self.podman('image', 'inspect', image, _log=False)
+        (info,) = json.loads(str(inspect_result))
+        volumes = info['Config'].get('Volumes', {})
+        volumepaths = { p for p in volumes.keys() }
+        mountpaths = { m.destination for m in self.mounts }
+        for k, v in volumes.items():
+            if v:
+                logger.warning(f'unexpected volume data: {k}: {v}')
+            if k not in mountpaths:
+                logger.warning(f'mount not provided for volume at {k}')
+        for m in self.mounts:
+            if m.destination not in volumepaths:
+                logger.warning(f'mount provided for {m.destination} was not requested by container')
 
     async def do_create(self):
         image = self.oci_container_image
         if isinstance(image, OciImage):
             await image.async_become_ready()
             image = image.oci_image_tag
+        await self._validate_mounts(image)
         if self.pod:
             await self.pod.async_become_ready()
         command_options = []
