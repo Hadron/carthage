@@ -31,7 +31,7 @@ class container_host(MachineModel, AsyncInjectable):
     aws_instance_type = 't3.medium'
     aws_availability_zone = 'us-east-1a'
 
-    add_provider(InjectionKey('aws_ami'), aws.image_provider(owner=aws.debian_ami_owner, name='debian-12-amd64-*'))
+    add_provider(InjectionKey('aws_ami'), aws.image_provider(owner=aws.debian_ami_owner, name='debian-13-amd64-*'))
 
     @provides('aws_net')
     class aws_net(NetworkModel):

@@ -182,6 +182,8 @@ class PodmanNetwork(HasContainerHostMixin, TechnologySpecificNetwork, OciManaged
             elif v4_config.gateway and v4_config.gateway  is not True:
                 options.extend([
                     '--gateway', str(v4_config.gateway)])
+            if v4_config.metric is not None:
+                options.extend(['-o', f'metric={v4_config.metric}'])
             if v4_config.dhcp:
                 options.extend(['--ipam-driver=dhcp'])
                 podman_unmanaged = True
