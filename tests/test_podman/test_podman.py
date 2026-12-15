@@ -234,6 +234,15 @@ class podman_layout(CarthageLayout):
             pool=('10.66.0.5', '10.66.0.20'))
 
         instantiated = injector_access(carthage.podman.PodmanNetwork)
+
+    @provides('metric_net')
+    class metric_net(NetworkModel):
+        v4_config = V4Config(
+            network='10.67.0.0/24',
+            metric=200)
+
+        instantiated = injector_access(carthage.podman.PodmanNetwork)
+
     class FromScratchDebian(PodmanFromScratchImage):
         oci_image_cmd = 'bash'
         oci_image_tag = 'localhost/from_scratch_debian'
@@ -765,6 +774,19 @@ async def test_podman_container_network(layout_fixture):
             pytest.xfail("Podman too old")
     finally:
         try: await layout.networked_container.machine.delete()
+        except Exception: pass
+
+@async_test
+async def test_podman_network_metric(layout_fixture):
+    "Test that a network's route metric is passed to podman"
+    network = layout_fixture.metric_net.instantiated
+    try:
+        await network.async_become_ready()
+        info = json.loads(str(await network.podman(
+            'network', 'inspect', network.name, _log=False)))[0]
+        assert info['options']['metric'] == '200'
+    finally:
+        try: await network.delete(force=True)
         except Exception: pass
 
 @pytest.mark.requires_podman_pod

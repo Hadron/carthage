@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ['debian:bookworm', 'debian:trixie', 'debian:unstable']
+        image: ['debian:trixie', 'debian:unstable']
         prefer_pip: [false, true]
         
 
@@ -94,7 +94,7 @@ jobs:
     concurrency: only_one_remote_podman
     needs: build_python_dist
     container:
-      image: 'debian:bookworm'
+      image: 'debian:trixie'
       options: --privileged
     env:
       AWS_ACCESS_KEY: ${{secrets.AWS_ACCESS_KEY}}
